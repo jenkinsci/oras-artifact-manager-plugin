@@ -65,8 +65,8 @@ public class OrasArtifactAction implements Action {
             return;
         }
         RegistryClient client = manager.getConfig().createClient();
-        Optional<RegistryClient.ArchivedFile> file =
-                client.findArchivedFile(manager.getRepository(), manager.getTag(), path);
+        Optional<RegistryClient.ArchivedFile> file = client.findArchivedFile(
+                manager.getRepository(), manager.getTag(), manager.getOwner(), manager.getCreatedWindow(), path);
         if (file.isEmpty()) {
             rsp.sendError(404, "No such archived file: " + path);
             return;

@@ -103,7 +103,17 @@ public class OrasGenericArtifactConfig implements Describable<OrasGenericArtifac
      * Build the OCI repository name for the given Jenkins job full name, honoring the configured prefix.
      */
     public String repositoryFor(String jobFullName) {
-        String repo = OrasNaming.repositoryFor(jobFullName);
+        return withPrefix(OrasNaming.repositoryFor(jobFullName));
+    }
+
+    /**
+     * Build the OCI repository name used by earlier versions for the given Jenkins job full name.
+     */
+    String legacyRepositoryFor(String jobFullName) {
+        return withPrefix(OrasNaming.legacyRepositoryFor(jobFullName));
+    }
+
+    private String withPrefix(String repo) {
         if (StringUtils.isNotBlank(prefix)) {
             return stripTrailingSlash(prefix) + "/" + repo;
         }

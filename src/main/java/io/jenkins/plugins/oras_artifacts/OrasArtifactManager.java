@@ -1,5 +1,6 @@
 package io.jenkins.plugins.oras_artifacts;
 
+import edu.umd.cs.findbugs.annotations.CheckForNull;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.AbortException;
 import hudson.EnvVars;
@@ -23,6 +24,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import jenkins.agents.ControllerToAgentFileCallable;
@@ -42,21 +45,89 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
 
     private static final Logger LOGGER = LoggerFactory.getLogger(OrasArtifactManager.class);
 
+    /**
+     * Margin around a build stored by an earlier version in which its files must have been created, to account for
+     * clock skew between the controller and agents.
+     */
+    private static final Duration LEGACY_CREATED_MARGIN = Duration.ofMinutes(5);
+
+    private static final String LEGACY_READ_ONLY =
+            "%s was stored by an earlier version of the ORAS Artifact Manager plugin: its artifacts are read-only"
+                    + " and its stashes can't be used. Please run a new build.";
+
     private final OrasGenericArtifactConfig config;
+
+    /**
+     * The OCI repository, kept as computed when the build started (e.g. to keep artifacts after a rename).
+     * {@code null} when loading a build stored by an earlier version.
+     */
+    private String repository;
+
+    private String tag;
+
+    /**
+     * The job full name, when the build started.
+     */
+    private String jobFullName;
+
+    /**
+     * The build timestamp, {@code null} for builds stored by an earlier version (see {@link #isLegacy()}).
+     */
+    @CheckForNull
+    private Long timestamp;
+
     private transient Run<?, ?> build;
-    private transient String repository;
-    private transient String tag;
 
     public OrasArtifactManager(Run<?, ?> build, OrasGenericArtifactConfig config) {
         this.config = config;
+        this.jobFullName = build.getParent().getFullName();
+        this.repository = config.repositoryFor(jobFullName);
+        this.tag = OrasNaming.buildTag(build.getNumber(), build.getTimeInMillis());
+        this.timestamp = build.getTimeInMillis();
         onLoad(build);
     }
 
     @Override
     public void onLoad(@NonNull Run<?, ?> build) {
         this.build = build;
-        this.repository = config.repositoryFor(build.getParent().getFullName());
-        this.tag = OrasNaming.buildTag(build.getNumber());
+        if (repository == null) {
+            // Stored by an earlier version, using the lossy naming of SECURITY-4062
+            this.jobFullName = build.getParent().getFullName();
+            this.repository = config.legacyRepositoryFor(jobFullName);
+            this.tag = OrasNaming.legacyBuildTag(build.getNumber());
+        }
+    }
+
+    /**
+     * Whether this build was stored by an earlier version. Its artifacts and stashes may have been written by
+     * another job, so its artifacts are only visible if its build root belongs to this build, and only those
+     * created while this build was running. Nothing is written for such builds.
+     */
+    boolean isLegacy() {
+        return timestamp == null;
+    }
+
+    BuildOwner getOwner() {
+        return new BuildOwner(jobFullName, build.getNumber(), timestamp);
+    }
+
+    /**
+     * The time window archived files must have been created in to be visible, if any.
+     */
+    @CheckForNull
+    RegistryClient.CreatedWindow getCreatedWindow() {
+        if (!isLegacy()) {
+            return null;
+        }
+        Instant start = Instant.ofEpochMilli(build.getStartTimeInMillis());
+        Instant end = build.isBuilding() ? Instant.now() : start.plusMillis(build.getDuration());
+        return new RegistryClient.CreatedWindow(start.minus(LEGACY_CREATED_MARGIN), end.plus(LEGACY_CREATED_MARGIN));
+    }
+
+    private void checkNotLegacy() throws AbortException {
+        if (isLegacy()) {
+            throw new AbortException(LEGACY_READ_ONLY.formatted(build));
+        }
     }
 
     @Override
@@ -65,22 +136,26 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
         if (artifacts.isEmpty()) {
             return;
         }
+        checkNotLegacy();
         OrasConnection connection = config.resolve();
-        connection
-                .createClient()
-                .ensureBuildRoot(repository, tag, build.getParent().getFullName(), build.getNumber());
+        connection.createClient().ensureBuildRoot(repository, tag, getOwner());
         LOGGER.debug("Archiving {} artifact(s) to {}:{}", artifacts.size(), repository, tag);
         workspace.act(new ArchiveFiles(connection, repository, tag, artifacts));
     }
 
     @Override
     public boolean delete() {
-        return config.createClient().delete(repository, tag);
+        RegistryClient client = config.createClient();
+        if (!isLegacy()) {
+            // Stashes stored by earlier versions have no owner, they might belong to another job
+            client.deleteAllStashes(repository, tag);
+        }
+        return client.delete(repository, tag, getOwner());
     }
 
     @Override
     public VirtualFile root() {
-        return new OrasVirtualFile(config.createClient(), repository, tag, "");
+        return new OrasVirtualFile(config.createClient(), repository, tag, getOwner(), getCreatedWindow(), "");
     }
 
     /**
@@ -116,6 +191,7 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
             boolean useDefaultExcludes,
             boolean allowEmpty)
             throws IOException, InterruptedException {
+        checkNotLegacy();
         FilePath tempDir = WorkspaceList.tempDir(workspace);
         if (tempDir == null) {
             throw new AbortException("Could not make temporary directory in " + workspace);
@@ -123,6 +199,8 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
         workspace.act(new Stash(
                 config.resolve(),
                 repository,
+                tag,
+                getOwner(),
                 name,
                 includes,
                 excludes,
@@ -140,15 +218,20 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
             @NonNull EnvVars env,
             @NonNull TaskListener listener)
             throws IOException, InterruptedException {
-        if (!config.createClient().hasStash(repository, name)) {
+        checkNotLegacy();
+        if (!config.createClient().hasStash(repository, tag, name)) {
             throw new AbortException("No such saved stash '" + name + "'");
         }
-        workspace.act(new Unstash(config.resolve(), repository, name));
+        workspace.act(new Unstash(config.resolve(), repository, tag, getOwner(), name));
     }
 
     @Override
     public void clearAllStashes(@NonNull TaskListener listener) {
-        config.createClient().deleteAllStashes(repository);
+        if (isLegacy()) {
+            // Stashes stored by earlier versions have no owner, they might belong to another job
+            return;
+        }
+        config.createClient().deleteAllStashes(repository, tag);
         listener.getLogger().println("Deleted all stashes on the ORAS registry");
     }
 
@@ -159,16 +242,17 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
             throw new AbortException(
                     "Cannot copy artifacts and stashes to %s using %s".formatted(to, artifactManager.getClass()));
         }
+        targetManager.checkNotLegacy();
         RegistryClient client = config.createClient();
         // Copy build artifacts
-        List<RegistryClient.ArchivedFile> files = client.listArchivedFiles(repository, tag);
+        List<RegistryClient.ArchivedFile> files =
+                client.listArchivedFiles(repository, tag, getOwner(), getCreatedWindow());
         if (!files.isEmpty()) {
-            client.ensureBuildRoot(
-                    targetManager.repository, targetManager.tag, to.getParent().getFullName(), to.getNumber());
+            client.ensureBuildRoot(targetManager.repository, targetManager.tag, targetManager.getOwner());
             for (RegistryClient.ArchivedFile file : files) {
                 Path tmp = Files.createTempFile("oras-artifact-manager-copy-", ".bin");
                 try {
-                    try (InputStream is = client.openFile(repository, tag, file.path())) {
+                    try (InputStream is = client.openFile(repository, file)) {
                         Files.copy(is, tmp, StandardCopyOption.REPLACE_EXISTING);
                     }
                     client.archiveFile(targetManager.repository, targetManager.tag, file.path(), tmp);
@@ -177,6 +261,16 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
                 }
             }
             listener.getLogger().printf("Copied %d artifact(s) to %s%n", files.size(), to);
+        }
+        // Copy stashes
+        if (isLegacy()) {
+            listener.getLogger().println(LEGACY_READ_ONLY.formatted(build));
+            return;
+        }
+        int stashes = client.copyAllStashes(
+                repository, tag, getOwner(), targetManager.repository, targetManager.tag, targetManager.getOwner());
+        if (stashes > 0) {
+            listener.getLogger().printf("Copied %d stash(es) to %s%n", stashes, to);
         }
     }
 
@@ -207,6 +301,8 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
     private record Stash(
             OrasConnection connection,
             String repository,
+            String buildTag,
+            BuildOwner owner,
             String name,
             String includes,
             String excludes,
@@ -238,7 +334,7 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
                 if (count == 0 && !allowEmpty) {
                     throw new AbortException("No files included in stash");
                 }
-                connection.createClient().pushStash(repository, name, tmp);
+                connection.createClient().pushStash(repository, buildTag, owner, name, tmp);
             } finally {
                 Files.deleteIfExists(tmp);
             }
@@ -249,7 +345,7 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
     /**
      * Master to slave callable that downloads and unpacks a stash from the ORAS registry.
      */
-    private record Unstash(OrasConnection connection, String repository, String name)
+    private record Unstash(OrasConnection connection, String repository, String buildTag, BuildOwner owner, String name)
             implements ControllerToAgentFileCallable<Void> {
 
         @Serial
@@ -259,7 +355,7 @@ public class OrasArtifactManager extends ArtifactManager implements StashManager
         public Void invoke(File f, VirtualChannel channel) throws IOException, InterruptedException {
             Path tmp = Files.createTempFile("oras-artifact-manager-unstash-", ".tgz");
             try {
-                connection.createClient().pullStash(repository, name, tmp);
+                connection.createClient().pullStash(repository, buildTag, owner, name, tmp);
                 try (InputStream is = Files.newInputStream(tmp)) {
                     new FilePath(f).untarFrom(is, FilePath.TarCompression.GZIP);
                 }
