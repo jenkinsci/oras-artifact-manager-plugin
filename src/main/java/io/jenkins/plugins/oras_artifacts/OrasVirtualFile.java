@@ -31,15 +31,40 @@ final class OrasVirtualFile extends VirtualFile {
 
     private final String repository;
     private final String tag;
+    private final BuildOwner owner;
+
+    @CheckForNull
+    private final RegistryClient.CreatedWindow window;
+
     private final String path;
 
     private final transient RegistryClient client;
 
-    OrasVirtualFile(RegistryClient client, String repository, String tag, String path) {
+    /**
+     * @param owner the build the root artifact must belong to
+     * @param window if set, only files created within this window are visible
+     */
+    OrasVirtualFile(
+            RegistryClient client,
+            String repository,
+            String tag,
+            BuildOwner owner,
+            @CheckForNull RegistryClient.CreatedWindow window,
+            String path) {
         this.client = client;
         this.repository = repository;
         this.tag = tag;
+        this.owner = owner;
+        this.window = window;
         this.path = path;
+    }
+
+    private OrasVirtualFile withPath(String path) {
+        return new OrasVirtualFile(client, repository, tag, owner, window, path);
+    }
+
+    private List<RegistryClient.ArchivedFile> listArchivedFiles() {
+        return client.listArchivedFiles(repository, tag, owner, window);
     }
 
     @NonNull
@@ -72,7 +97,7 @@ final class OrasVirtualFile extends VirtualFile {
     public VirtualFile getParent() {
         int idx = path.lastIndexOf('/');
         String parentPath = idx >= 0 ? path.substring(0, idx) : "";
-        return new OrasVirtualFile(client, repository, tag, parentPath);
+        return withPath(parentPath);
     }
 
     @Override
@@ -81,8 +106,7 @@ final class OrasVirtualFile extends VirtualFile {
             return true;
         }
         String prefix = path + "/";
-        return client.listArchivedFiles(repository, tag).stream()
-                .anyMatch(f -> f.path().startsWith(prefix));
+        return listArchivedFiles().stream().anyMatch(f -> f.path().startsWith(prefix));
     }
 
     @Override
@@ -100,7 +124,7 @@ final class OrasVirtualFile extends VirtualFile {
     public VirtualFile[] list() {
         String prefix = path.isEmpty() ? "" : path + "/";
         Set<String> children = new LinkedHashSet<>();
-        for (RegistryClient.ArchivedFile file : client.listArchivedFiles(repository, tag)) {
+        for (RegistryClient.ArchivedFile file : listArchivedFiles()) {
             if (!file.path().startsWith(prefix)) {
                 continue;
             }
@@ -113,7 +137,7 @@ final class OrasVirtualFile extends VirtualFile {
         }
         List<VirtualFile> result = new ArrayList<>();
         for (String childPath : children) {
-            result.add(new OrasVirtualFile(client, repository, tag, childPath));
+            result.add(withPath(childPath));
         }
         return result.toArray(new VirtualFile[0]);
     }
@@ -122,7 +146,7 @@ final class OrasVirtualFile extends VirtualFile {
     @Override
     public VirtualFile child(@NonNull String name) {
         String childPath = path.isEmpty() ? name : path + "/" + name;
-        return new OrasVirtualFile(client, repository, tag, childPath);
+        return withPath(childPath);
     }
 
     @Override
@@ -144,7 +168,7 @@ final class OrasVirtualFile extends VirtualFile {
     public InputStream open() throws IOException {
         RegistryClient.ArchivedFile file =
                 findFile().orElseThrow(() -> new FileNotFoundException("No such archived file: " + path));
-        return client.openFile(repository, tag, file.path());
+        return client.openFile(repository, file);
     }
 
     @Override
@@ -156,8 +180,6 @@ final class OrasVirtualFile extends VirtualFile {
         if (path.isEmpty()) {
             return Optional.empty();
         }
-        return client.listArchivedFiles(repository, tag).stream()
-                .filter(f -> f.path().equals(path))
-                .findFirst();
+        return listArchivedFiles().stream().filter(f -> f.path().equals(path)).findFirst();
     }
 }

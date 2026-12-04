@@ -17,10 +17,11 @@ Stores archived build artifacts and stashes in an OCI registry using
 
 ### Artifact model
 
-- The OCI **repository** is the sanitized Jenkins job full name (folders included), e.g. the job
-  `folder/My Job` maps to the repository `folder/my-job`.
+- The OCI **repository** is the sanitized Jenkins job full name (folders included), suffixed with a
+  hash of the exact job full name, e.g. the job `folder/My Job` maps to the repository
+  `folder/my-job-<hash>`. The hash keeps jobs such as `My Job` and `my-job` apart.
 - Every build's archived artifacts are anchored by a small "root" artifact, tagged with the build
-  number (e.g. `9`).
+  number and timestamp (e.g. `9-1762700000000`).
   This root artifact carries no content of its own; it only exists to be referenced.
 - Every archived file is pushed as its own single-layer manifest that refers back to the build's
   root artifact using the OCI 1.1 `subject` field (i.e. it's a
@@ -29,7 +30,22 @@ Stores archived build artifacts and stashes in an OCI registry using
   manifest annotation and as the layer's `org.opencontainers.image.title` annotation.
 - Discovering every file archived for a build is therefore a single call to the registry's
   referrers API for the root artifact's digest - no separate index needs to be built or maintained.
-- Stashes are simpler: a single artifact, tagged `stash-<name>`, with one tar.gz layer.
+- Stashes are simpler: a single artifact, tagged `stash-<build root tag>-<name>`, with one tar.gz layer.
+- Build root artifacts and stashes are annotated with the job full name, build number and build
+  timestamp that created them. The plugin refuses to use an artifact owned by another build.
+- The repository and tag of a build are kept in its `build.xml`, so renaming a job keeps its artifacts.
+
+> [!NOTE]
+> The storage layout changed to fix SECURITY-4062. Builds stored by earlier versions keep using
+> their former repository and tag, read-only:
+>
+> - their artifacts are only shown if their build root belongs to them, and only those created
+>   while the build was running (other jobs could write to the same repository);
+> - their stashes can't be used anymore (they don't record which job created them): builds running
+>   while upgrading fail when unstashing, and restarting a stage of such builds doesn't copy stashes;
+> - deleting them only deletes their build root and its files if it belongs to them.
+>
+> If several controllers share the same registry, give each one its own repository prefix.
 
 
 Example of an Artifact (discovered via ORAS)
